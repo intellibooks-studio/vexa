@@ -42,6 +42,7 @@ import type { BotPipeline } from './pipeline.js';
 import type { BotRecordingSink } from './recording.js';
 import type { TelemetrySink } from './ports.js';
 import type { RemoteAudioActivityTap } from './aloneness.js';
+import { fileURLToPath } from 'node:url';
 import { createTtsPlayback } from './tts-playback.js';
 
 /** Float32 PCM → base64 of its little-endian bytes — the EXACT codec wire payload, so a stored
@@ -1250,34 +1251,41 @@ export async function startRecording(page: Page, inv: Invocation, recording: Bot
 export interface SpeakController {
   /** Begin speaking `text` (TTS synthesized + injected via the VM's PulseAudio chain). */
   speak(text: string, voice?: string): Promise<void>;
+  /** Play the recorded "this meeting is being recorded" notice once, after the bot is let in. */
+  announce(): Promise<void>;
   /** Stop any in-flight speech (barge-in). */
   stop(): Promise<void>;
 }
+
+/** The recorded notice: raw s16le, 24 kHz, mono, next to dist/. */
+const RECORDING_NOTICE = fileURLToPath(new URL('../assets/recording-notice.pcm', import.meta.url));
 
 export function createSpeakController(page: Page, inv: Invocation): SpeakController {
   const enabled = !!inv.voiceAgentEnabled;
   const platform = inv.platform;
   const tts = createTtsPlayback((m) => console.log(`[bot] ${m}`));   // OS-level TTS→tts_sink half
 
-  // Toggle the meeting-UI mic button so the bot is audible only while speaking (production
-  // unmutes before speech + auto-mutes after — index.ts:1039–1059). The PulseAudio source
-  // (tts_sink → virtual_mic) is the actual audio path and is provided by the VM image.
-  const setMic = async (on: boolean): Promise<void> => {
-    // Runs IN THE BROWSER; reach the DOM via globalThis (no DOM types in this Node-typed file).
-    await page.evaluate(({ on, platform }) => {
-      const doc = (globalThis as any).document;
-      const click = (sel: string) => doc?.querySelector(sel)?.click();
-      if (platform === 'teams') click('#microphone-button');
-      else if (platform === 'zoom') click('.join-audio-container__btn');
-      else {
-        // Google Meet / Jitsi: the mic toggle is identified by its aria-label —
-        // "microphone" on Meet, "Toggle mute audio" on stock jitsi builds.
-        const btn = Array.from(doc?.querySelectorAll('[role="button"],button') ?? [])
-          .find((b: any) => /microphone|mute audio/i.test(b.getAttribute('aria-label') ?? '')) as any;
-        btn?.click();
-      }
-      void on; // toggle is a click; on/off intent is logged by the caller
-    }, { on, platform }).catch(() => { /* L4: best-effort UI drive */ });
+  // Set the meeting-UI mic on or off. The button only toggles, so read its label first ("Unmute mic",
+  // "Turn on microphone" = off now) and click only when it has to change. Returns the state after.
+  const micState = (click: boolean): Promise<{ label: string; on: boolean | null }> => page.evaluate(({ click, platform }) => {
+    const doc = (globalThis as any).document;
+    const btn = (platform === 'teams' ? doc?.querySelector('#microphone-button')
+      : platform === 'zoom' ? doc?.querySelector('.join-audio-container__btn')
+        : Array.from(doc?.querySelectorAll('[role="button"],button') ?? [])
+          .find((b: any) => /microphone|mute audio/i.test(b.getAttribute('aria-label') ?? ''))) as any;
+    if (click) btn?.click();
+    const label = String(btn?.getAttribute('aria-label') ?? btn?.getAttribute('title') ?? '');
+    return { label, on: /unmute|turn on/i.test(label) ? false : /mute|turn off/i.test(label) ? true : null };
+  }, { click, platform }).catch(() => ({ label: '', on: null }));
+
+  const setMic = async (on: boolean): Promise<boolean | null> => {
+    const before = await micState(false);
+    if (before.on === on) return on;
+    await micState(true);
+    await new Promise((r) => setTimeout(r, 700));
+    const after = await micState(false);
+    console.log(`[bot] mic ${on ? 'on' : 'off'}: "${before.label}" -> "${after.label}"`);
+    return after.on;
   };
 
   return {
@@ -1288,6 +1296,15 @@ export function createSpeakController(page: Page, inv: Invocation): SpeakControl
       // (b) synthesize via the TTS service + stream PCM to tts_sink → virtual_mic (the bot's mic).
       await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
       await setMic(false);                                    // (c) re-mute after the tail
+    },
+    async announce(): Promise<void> {
+      if (!enabled) return;
+      await new Promise((r) => setTimeout(r, 3000));          // the call's audio connects just after admission
+      const live = await setMic(true);
+      if (live === false) { console.error('[bot] recording notice NOT played: the meeting did not let the bot unmute'); return; }
+      const ok = await tts.playFile(RECORDING_NOTICE);
+      await setMic(false);
+      console.log(`[bot] recording notice ${ok ? 'played' : 'NOT played'} at ${new Date().toISOString()}`);
     },
     async stop(): Promise<void> {
       if (!enabled) return;

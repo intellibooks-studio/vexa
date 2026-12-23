@@ -18,6 +18,7 @@
 import { spawn, execSync, type ChildProcess } from 'node:child_process';
 import https from 'node:https';
 import http from 'node:http';
+import { createReadStream, existsSync } from 'node:fs';
 
 const PAPLAY_ARGS = ['--raw', '--format=s16le', '--rate=24000', '--channels=1', '--device=tts_sink'];
 
@@ -36,6 +37,8 @@ export interface TtsPlayback {
    *  playback finishes. Best-effort: a synthesis/playback failure logs + resolves (never throws out
    *  — the voice handler must not break the orchestrator). */
   speak(text: string, voice?: string): Promise<void>;
+  /** Play a recorded clip (s16le, 24 kHz, mono). True only when it played to the end. */
+  playFile(path: string): Promise<boolean>;
   /** Interrupt any in-flight playback (barge-in) + re-mute. */
   stop(): void;
 }
@@ -93,5 +96,27 @@ export function createTtsPlayback(log: (m: string) => void = () => { /* */ }): T
     });
   };
 
-  return { speak, stop };
+  const playFile = async (path: string): Promise<boolean> => {
+    if (!existsSync(path)) { log(`[tts] no clip at ${path}`); return false; }
+    setTtsMute(false, log);
+    return new Promise<boolean>((resolve) => {
+      const p = spawn('paplay', PAPLAY_ARGS, { stdio: ['pipe', 'pipe', 'pipe'] });
+      proc = p;
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (proc === p) proc = null;
+        setTtsMute(true, log);
+        resolve(ok);
+      };
+      p.stderr?.on('data', (d: Buffer) => log(`[tts] paplay: ${d.toString().trim()}`));
+      p.on('exit', (code) => done(code === 0));
+      p.on('error', (e) => { log(`[tts] paplay error: ${String(e)}`); done(false); });
+      p.stdin?.on('error', () => { /* killed mid-clip: 'exit' reports it */ });
+      createReadStream(path).on('error', (e) => { log(`[tts] clip: ${String(e)}`); p.kill(); }).pipe(p.stdin!);
+    });
+  };
+
+  return { speak, playFile, stop };
 }
